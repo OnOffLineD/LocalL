@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use locall::config::{base_dir, default_db_path, is_image_content_ext, load_config, Config, PathList};
 use locall::embed::{find_python, Embedder, ImageWorker};
 use locall::hotkey::HotkeyManager;
-use locall::search::{SearchResult, Searcher};
+use locall::search::{parse_query, SearchResponse, Searcher};
 use locall::update::{self, Release};
 use locall::autostart;
 use serde::{Deserialize, Serialize};
@@ -505,28 +505,55 @@ fn spawn_folder_job(proxy: EventLoopProxy<UserEvent>, cfg: Config, op: FolderOp,
     });
 }
 
-fn run_query(searcher: &Searcher, embedder: &mut Option<Embedder>, query: &Query) -> Result<Vec<SearchResult>> {
+fn run_query(
+    searcher: &Searcher,
+    embedder: &mut Option<Embedder>,
+    embed_cache: &mut Option<(String, Vec<f32>)>,
+    query: &Query,
+) -> Result<SearchResponse> {
     match query {
         Query::Text { query, kind } => {
-            let vec = match embedder.as_mut().map(|e| e.query(query)) {
-                Some(Ok(v)) => Some(v),
-                Some(Err(_)) => {
-                    // 작업자가 죽었으면 버리고, 이름 일치만으로라도 답한다
-                    if embedder.as_mut().map_or(false, |e| !e.is_alive()) {
-                        *embedder = None;
+            let pq = parse_query(query);
+            if pq.positive.is_empty() {
+                return searcher.search_parsed(&pq, None, kind, FETCH);
+            }
+            let has_cached = embed_cache
+                .as_ref()
+                .map_or(false, |(q, _)| q == &pq.positive);
+            if !has_cached {
+                match embedder.as_mut().map(|e| e.query(&pq.positive)) {
+                    Some(Ok(v)) => {
+                        *embed_cache = Some((pq.positive.clone(), v));
                     }
-                    None
+                    Some(Err(_)) => {
+                        // 작업자가 죽었으면 버리고, 이름 일치만으로라도 답한다
+                        if embedder.as_mut().map_or(false, |e| !e.is_alive()) {
+                            *embedder = None;
+                        }
+                        *embed_cache = None;
+                    }
+                    None => {
+                        *embed_cache = None;
+                    }
                 }
-                None => None,
-            };
-            searcher.search(query, vec.as_deref(), kind, FETCH)
+            }
+            let vec = embed_cache
+                .as_ref()
+                .and_then(|(q, v)| (q == &pq.positive).then_some(v.as_slice()));
+            searcher.search_parsed(&pq, vec, kind, FETCH)
         }
         Query::Image { path } => {
             let e = embedder
                 .as_mut()
                 .ok_or_else(|| anyhow!("AI 모델을 불러오는 중입니다. 잠시 후 자동으로 다시 찾습니다."))?;
             let vec = e.image(Path::new(path))?;
-            searcher.search_image(&vec, FETCH)
+            let results = searcher.search_image(&vec, FETCH)?;
+            Ok(SearchResponse {
+                results,
+                hidden: 0,
+                filters: Vec::new(),
+                only_excludes: false,
+            })
         }
     }
 }
@@ -553,6 +580,7 @@ fn search_worker(
     };
 
     let mut embedder: Option<Embedder> = None;
+    let mut embed_cache: Option<(String, Vec<f32>)> = None;
     let mut model_note = MODEL_LOADING.to_string();
     let mut last: Option<(u64, Query)> = None;
     // 사진 작업자는 ONNX 사용 시 처음 사진을 찾을 때 따로 띄운다. 그동안에도 글자 검색은 계속된다.
@@ -632,21 +660,24 @@ fn search_worker(
         }
 
         let had_model = embedder.is_some();
-        let outcome = run_query(&searcher, &mut embedder, &query);
+        let outcome = run_query(&searcher, &mut embedder, &mut embed_cache, &query);
         if had_model && embedder.is_none() {
             model_note = "AI 모델 작업자가 종료되어 검색어가 들어간 파일만 찾습니다 (data\\embed.log 참고).".to_string();
         }
 
         match outcome {
-            Ok(results) => {
+            Ok(resp) => {
                 status(&idle_status(searcher.stats().0 > 0, &model_note, downloading));
-                if let Ok(json) = serde_json::to_string(&results) {
+                if let Ok(json) = serde_json::to_string(&resp) {
                     let _ = proxy.send_event(UserEvent::Render { seq, json });
                 }
             }
             Err(e) => {
                 status(&format!("검색 실패: {:#}", e));
-                let _ = proxy.send_event(UserEvent::Render { seq, json: "[]".to_string() });
+                let _ = proxy.send_event(UserEvent::Render {
+                    seq,
+                    json: r#"{"results":[],"hidden":0,"filters":[],"only_excludes":false}"#.to_string(),
+                });
             }
         }
     }

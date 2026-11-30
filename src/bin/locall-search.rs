@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use locall::config::{default_db_path, load_config};
 use locall::embed::Embedder;
-use locall::search::Searcher;
+use locall::search::{parse_query, Searcher};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -54,17 +54,37 @@ fn main() -> Result<()> {
     }
 
     for q in &args.queries {
+        let pq = parse_query(q);
         let t = Instant::now();
-        let vec = match embedder.as_mut() {
-            Some(e) => Some(e.query(q)?),
-            None => None,
+        let vec = if pq.positive.is_empty() {
+            None
+        } else {
+            match embedder.as_mut() {
+                Some(e) => Some(e.query(&pq.positive)?),
+                None => None,
+            }
         };
         let embed_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = Instant::now();
-        let results = searcher.search(q, vec.as_deref(), &args.kind, args.n)?;
-        println!("== {}  (임베딩 {:.0}ms · 검색 {:.0}ms)", q, embed_ms, t.elapsed().as_secs_f64() * 1000.0);
-        for r in results {
-            println!("  {:.3} [{}] {}", r.score, r.match_type, r.path);
+        let resp = searcher.search_parsed(&pq, vec.as_deref(), &args.kind, args.n)?;
+        let hidden_note = if resp.hidden > 0 {
+            format!(" · {}개 숨김", resp.hidden)
+        } else {
+            String::new()
+        };
+        println!(
+            "== {}  (임베딩 {:.0}ms · 검색 {:.0}ms{})",
+            q,
+            embed_ms,
+            t.elapsed().as_secs_f64() * 1000.0,
+            hidden_note
+        );
+        if resp.only_excludes {
+            println!("  (제외 조건만으로는 검색할 수 없습니다)");
+        } else {
+            for r in resp.results {
+                println!("  {:.3} [{}] {}", r.score, r.match_type, r.path);
+            }
         }
     }
     Ok(())

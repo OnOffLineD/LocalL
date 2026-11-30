@@ -166,6 +166,51 @@
     font-weight: 600;
   }
 
+  /* 제외 필터 칩 바 */
+  .exclude-bar {
+    display: none;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 18px;
+    background: rgba(255, 255, 255, 0.015);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    flex-shrink: 0;
+  }
+  .exclude-bar.show {
+    display: flex;
+  }
+  .exclude-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    background: rgba(248, 113, 113, 0.12);
+    border: 1px solid rgba(248, 113, 113, 0.3);
+    color: #FCA5A5;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .exclude-chip:hover {
+    background: rgba(248, 113, 113, 0.22);
+    border-color: rgba(248, 113, 113, 0.5);
+    color: #FEE2E2;
+  }
+  .exclude-chip-x {
+    font-size: 12px;
+    line-height: 1;
+    opacity: 0.75;
+  }
+  .exclude-hidden {
+    margin-left: auto;
+    font-size: 11px;
+    color: #94A3B8;
+    white-space: nowrap;
+  }
+
   /* 결과 목록 */
   .result-list {
     flex: 1;
@@ -844,7 +889,7 @@
       type="text"
       class="search-input"
       id="input-query"
-      placeholder="파일명 또는 문서 내용을 입력하세요…"
+      placeholder="파일명·내용 입력 (제외: -단어 -.pdf -dir:폴더)"
       autocomplete="off"
       spellcheck="false"
       autofocus
@@ -871,6 +916,9 @@
     <div class="tab-pill" data-kind="video">동영상</div>
     <div class="tab-pill" data-kind="audio">오디오</div>
   </div>
+
+  <!-- 적용된 제외 조건 칩 바 -->
+  <div class="exclude-bar" id="exclude-bar"></div>
 
   <!-- 결과 목록 영역 -->
   <div class="result-list" id="results-container">
@@ -1034,6 +1082,8 @@
   const tabsBar = document.getElementById("tabs-bar");
   const tabIndicator = document.getElementById("tab-indicator");
   const tabPills = Array.from(document.querySelectorAll(".tab-pill"));
+  const excludeBar = document.getElementById("exclude-bar");
+  let currentFilters = [];
 
   // 모핑 인디케이터 위치 갱신 함수
   function updateTabIndicator(pill) {
@@ -1092,15 +1142,52 @@
     }
   }
 
+  function renderExcludeBar(filters, hidden) {
+    currentFilters = filters || [];
+    if (!excludeBar) return;
+    if (currentFilters.length === 0 && !hidden) {
+      excludeBar.classList.remove("show");
+      excludeBar.innerHTML = "";
+      return;
+    }
+    const chipsHtml = currentFilters
+      .map((f, idx) => `<button type="button" class="exclude-chip" data-idx="${idx}" title="클릭해서 제외 해제 (${escapeHtml(f.raw)})"><span>− ${escapeHtml(f.label)}</span><span class="exclude-chip-x">×</span></button>`)
+      .join("");
+    const hiddenHtml = hidden > 0
+      ? `<span class="exclude-hidden">제외 조건으로 ${hidden}개 숨김</span>`
+      : "";
+    excludeBar.innerHTML = chipsHtml + hiddenHtml;
+    excludeBar.classList.add("show");
+  }
+
+  if (excludeBar) {
+    excludeBar.addEventListener("click", (e) => {
+      const chipEl = e.target.closest(".exclude-chip");
+      if (!chipEl) return;
+      const idx = Number(chipEl.dataset.idx);
+      const chip = currentFilters[idx];
+      if (!chip) return;
+      const val = input.value;
+      const before = val.slice(0, chip.start);
+      const after = val.slice(chip.end);
+      const next = (before + " " + after).replace(/\s+/g, " ").trim();
+      input.value = next;
+      triggerSearch();
+      input.focus();
+    });
+  }
+
   // 검색 트리거
   function triggerSearch() {
-    const q = input.value.trim();
+    const raw = input.value;
+    const q = raw.trim();
     if (clearBtn) {
       clearBtn.style.display = q ? "flex" : "none";
     }
     searchSeq++;
     if (activeImage) {
-      if (input.value === activeImage.text) {
+      if (raw === activeImage.text) {
+        renderExcludeBar([], 0);
         postToRust({ type: "search_image", path: activeImage.path, seq: searchSeq });
         return;
       }
@@ -1108,10 +1195,11 @@
     }
     if (!q) {
       currentResults = [];
+      renderExcludeBar([], 0);
       renderEmpty("찾는 내용을 적거나, 사진을 붙여넣기(Ctrl+V) 하세요.");
       return;
     }
-    postToRust({ type: "search", query: q, kind: currentKind, seq: searchSeq });
+    postToRust({ type: "search", query: raw, kind: currentKind, seq: searchSeq });
   }
 
   // Rust -> JS: 이 사진과 비슷한 사진 찾기 시작
@@ -1168,13 +1256,29 @@
   });
 
   // 결과 렌더링 (Rust -> JS)
-  window.renderSearchResults = function(results, seq) {
+  window.renderSearchResults = function(payload, seq) {
     if (seq !== undefined && seq !== searchSeq) return;   // 이미 다른 검색으로 넘어감
-    currentResults = results || [];
+    const resp = Array.isArray(payload)
+      ? { results: payload, hidden: 0, filters: [], only_excludes: false }
+      : (payload || { results: [], hidden: 0, filters: [], only_excludes: false });
+    currentResults = resp.results || [];
+    const hidden = resp.hidden || 0;
+    const filters = resp.filters || [];
+    const onlyExcludes = !!resp.only_excludes;
     selectedIndex = 0;
 
+    renderExcludeBar(filters, hidden);
+
     if (currentResults.length === 0) {
-      renderEmpty(activeImage ? "비슷한 사진을 찾지 못했습니다." : "찾지 못했습니다. 다른 표현으로 시도해 보세요.");
+      if (activeImage) {
+        renderEmpty("비슷한 사진을 찾지 못했습니다.");
+      } else if (onlyExcludes) {
+        renderEmpty("제외 조건만으로는 검색할 수 없습니다. 찾을 검색어를 함께 입력하세요.");
+      } else if (hidden > 0) {
+        renderEmpty("제외 조건 때문에 " + hidden + "개가 숨겨졌습니다.");
+      } else {
+        renderEmpty("찾지 못했습니다. 다른 표현으로 시도해 보세요.");
+      }
       return;
     }
 
