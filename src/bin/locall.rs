@@ -25,6 +25,7 @@ const FETCH: usize = 28; // 검색해 오는 결과 수
 const MODEL_LOADING: &str = "AI 모델을 불러오는 중… 그동안은 이름·본문에 검색어가 들어간 파일만 찾습니다.";
 const IMAGE_MODEL_LOADING: &str = "사진 검색 모델을 불러오는 중… (처음 한 번, 20초 안팎) 준비되면 자동으로 다시 찾습니다.";
 const NO_INDEX: &str = "아직 색인이 없습니다. ⚙ 설정 → 색인 만들기 / 갱신을 실행하세요.";
+const BODY_BEHIND: &str = "본문 검색이 좋아졌습니다 · ⚙ 설정 → 색인 만들기 / 갱신을 한 번 실행하면 본문 전체·스캔 PDF 글자까지 찾습니다.";
 
 #[derive(Deserialize, Debug)]
 #[serde(tag = "type")]
@@ -150,8 +151,9 @@ enum Job {
 }
 
 /// 검색하지 않을 때의 상태줄. 모델을 받는 중이면 색인이 없어도 받는 상황을 같이 보인다.
-fn idle_status(has_index: bool, note: &str, downloading: bool) -> String {
+fn idle_status(has_index: bool, note: &str, downloading: bool, body_behind: bool) -> String {
     match (has_index, downloading) {
+        (true, _) if note.is_empty() && body_behind => BODY_BEHIND.to_string(),
         (true, _) => note.to_string(),
         (false, true) => format!("{}  {}", note, NO_INDEX),
         (false, false) => NO_INDEX.to_string(),
@@ -637,7 +639,7 @@ fn search_worker(
             Some(x) => x,
             None => {
                 let note = image_note.take().unwrap_or_else(|| model_note.clone());
-                status(&idle_status(searcher.stats().0 > 0, &note, downloading));
+                status(&idle_status(searcher.stats().0 > 0, &note, downloading, searcher.body_index_behind()));
                 continue;
             }
         };
@@ -667,7 +669,7 @@ fn search_worker(
 
         match outcome {
             Ok(resp) => {
-                status(&idle_status(searcher.stats().0 > 0, &model_note, downloading));
+                status(&idle_status(searcher.stats().0 > 0, &model_note, downloading, searcher.body_index_behind()));
                 if let Ok(json) = serde_json::to_string(&resp) {
                     let _ = proxy.send_event(UserEvent::Render { seq, json });
                 }
@@ -1096,6 +1098,7 @@ fn run_app() -> Result<()> {
                         "gpu_label": gpu_label,
                         "update": update_view,
                         "folders": { "roots": count(PathList::Roots), "excludes": count(PathList::Excludes) },
+                        "index_hint": locall::store::body_index_behind(&db_path),
                     });
                     let js = format!(
                         "window.onConfigLoaded({}); window.setStatus({});",

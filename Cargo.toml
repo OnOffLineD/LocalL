@@ -1,6 +1,6 @@
 [package]
 name = "locall"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 authors = ["OnOffLineD <OnOffLineD@users.noreply.github.com>"]
 description = "High-performance portable desktop AI search tool in Rust"
@@ -71,6 +71,13 @@ windows = { version = "0.58", features = [
     "Win32_UI_Controls_Dialogs",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    # Windows 내장 OCR (PDF 속 그림·스캔 쪽의 글자 읽기)
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
 ] }
 
 [build-dependencies]

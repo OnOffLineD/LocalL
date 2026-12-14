@@ -56,6 +56,10 @@ jobs:
       - name: Build
         run: cargo build --release --bins --locked
 
+      # 색인 구조 올리기·옛 색인과의 호환(업데이트 뒤 기존 사용자 색인)·업데이트 설치 시험
+      - name: Test
+        run: cargo test --release --lib --locked
+
       # 실행 중에 불러오는 DLL. 판을 고정하고 SHA-256을 확인한다.
       # - onnxruntime.dll: ort 2.0.0-rc.15는 ONNX Runtime 1.17 이상이 필요하다
       # - pdfium.dll: pdfium-render 0.9.4의 pdfium_latest는 PDFium 7881에 맞춰져 있다

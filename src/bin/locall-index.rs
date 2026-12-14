@@ -2,9 +2,12 @@ use anyhow::Result;
 use clap::Parser;
 use locall::config::{default_db_path, has_content, kind_label, load_config, Config};
 use locall::embed::{load_index_image, Embedder, GpuUse};
-use locall::extract::{chunk_text, extract_text, pdf_first_page_image, NotSupported};
+use locall::extract::{chunk_text, extract_doc, pdf_first_page_image, NotSupported};
 use locall::scan::{walk_files, ScanReport};
-use locall::store::{add_vector, bump_version, connect, drop_vectors, get_meta, remove_file, set_meta};
+use locall::store::{
+    add_page_vector, add_vector, bump_version, connect, drop_vectors, get_meta, mark_body_done, remove_file, replace_body,
+    set_meta,
+};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +27,9 @@ struct Args {
 
     #[arg(long, default_value_t = 0, help = "내용 임베딩할 파일 수 제한 (시험용)")]
     limit: usize,
+
+    #[arg(long, help = "사진 내용 임베딩은 이번에 건너뜀 (문서만, 시험용)")]
+    skip_images: bool,
 
     #[arg(long, help = "Rust로 못 읽는 파일을 실패로 적지 않고 대기로 남김 (뒤이어 파이썬 색인기를 돌릴 때)")]
     leave_unsupported: bool,
@@ -360,60 +366,182 @@ fn flush_docs(con: &mut rusqlite::Connection, emb: &mut Embedder, buf: &mut DocB
     Ok(())
 }
 
-/// 문서 본문 → 조각 → 임베딩. Rust로 못 읽는 파일은 대기로 남기고 그 수를,
-/// 글자가 없는 PDF(스캔본)는 목록으로 돌려준다.
+/// 문서 한 건 (내용 색인 대기 또는 본문 색인 대기)
+struct DocRow {
+    id: i64,
+    path: String,
+    name: String,
+    ext: String,
+    size: u64,
+    mtime: f64,
+    /// 의미 벡터(본문 조각)를 아직 안 만들었으면 true. false면 본문 색인(키워드·OCR·사진)만 새로 만든다
+    /// (업데이트 전에 색인한 문서).
+    needs_embed: bool,
+}
+
+#[derive(Default)]
+struct DocStats {
+    chunks: usize,
+    body: usize,
+    ocr_pages: usize,
+    ocr_chars: usize,
+    images: usize,
+}
+
+/// 문서 속 사진을 시각 인코더로 벡터화해 그 파일의 "몇 쪽 그림" 벡터로 넣는다 (있던 것은 바꾼다)
+fn add_doc_images(
+    con: &mut rusqlite::Connection,
+    emb: &mut Embedder,
+    fid: i64,
+    images: &[locall::extract::DocImage],
+) -> Result<usize> {
+    if images.is_empty() || !emb.has_vision() {
+        return Ok(0);
+    }
+    let mut vecs = Vec::new();
+    for img in images {
+        if let Ok(v) = emb.image_rgb(&img.image) {
+            vecs.push((img.page, v));
+        }
+    }
+    let tx = con.transaction()?;
+    tx.execute("DELETE FROM vectors WHERE file_id=? AND kind='image' AND page IS NOT NULL", params![fid])?;
+    for (page, v) in &vecs {
+        add_page_vector(&tx, fid, "image", &to_f16_bytes(v), *page)?;
+    }
+    tx.commit()?;
+    Ok(vecs.len())
+}
+
+/// 문서 본문 → (1) 키워드용 본문 색인(전체 글자 + OCR, 쪽 번호) (2) 의미 벡터 조각 (3) 문서 속 사진 벡터.
+/// Rust로 못 읽는 파일은 대기로 남기고 그 수를, 글자가 없는 PDF(스캔본)는 목록으로 돌려준다.
 fn docs_phase(
     con: &mut rusqlite::Connection,
     emb: &mut Embedder,
     cfg: &Config,
-    rows: &[(i64, String, String, String, u64)],
+    rows: &[DocRow],
 ) -> Result<(Vec<i64>, Vec<(i64, String)>)> {
     use rayon::prelude::*;
+    let opts = cfg.extract_options();
+    if opts.ocr && !locall::ocr::available() {
+        println!("[OCR] 이 PC에는 OCR 인식 언어가 없어 그림 속 글자는 건너뜁니다 (Windows 설정 → 언어에서 한국어 추가 시 사용 가능)");
+    }
+    // 업데이트 전에 색인한 문서 중 본문 벡터가 하나도 없는 것(스캔 PDF 등): OCR 글자가 나오면 의미 벡터도 만든다
+    let with_text: HashSet<i64> = {
+        let mut stmt = con.prepare("SELECT DISTINCT file_id FROM vectors WHERE kind='text'")?;
+        let r = stmt.query_map([], |r| r.get::<_, i64>(0))?.flatten().collect();
+        r
+    };
     let mut prog = Progress::new("문서", rows.len());
     let mut buf = DocBuffer { files: Vec::new(), chunks: 0 };
-    let mut n_chunks = 0usize;
+    let mut st = DocStats::default();
     let mut left = Vec::new();
     let mut scanned = Vec::new();
     let mut done = 0usize;
-    // 32개씩 여러 스레드로 글자를 꺼낸 뒤, 순서대로 조각을 모아 임베딩한다
+    // 32개씩 여러 스레드로 글자를 꺼낸 뒤(OCR도 여기서), 순서대로 색인에 넣는다
     for group in rows.chunks(32) {
-        let extracted: Vec<Option<Result<Vec<String>>>> = group
+        let extracted: Vec<Option<Result<locall::extract::DocContent>>> = group
             .par_iter()
-            .map(|(_, path, _, ext, size)| {
-                if *size > cfg.max_doc_mb * MB {
+            .map(|r| {
+                if r.size > cfg.max_doc_mb * MB {
                     return None;
                 }
-                Some(
-                    extract_text(Path::new(path), ext)
-                        .map(|t| chunk_text(&t, cfg.chunk_chars, cfg.max_chunks_per_file)),
-                )
+                Some(extract_doc(Path::new(&r.path), &r.ext, &opts))
             })
             .collect();
-        for ((fid, path, name, ext, _), res) in group.iter().zip(extracted) {
-            done += 1;
-            match res {
-                None => {
-                    con.execute("UPDATE files SET content_state=2 WHERE id=?", params![fid])?;
-                }
-                Some(Err(e)) if e.downcast_ref::<NotSupported>().is_some() => left.push(*fid),
-                Some(Err(_)) => {
-                    con.execute("UPDATE files SET content_state=-1 WHERE id=?", params![fid])?;
-                }
-                Some(Ok(chunks)) if chunks.is_empty() && ext == "pdf" => scanned.push((*fid, path.clone())),
-                Some(Ok(chunks)) if chunks.is_empty() => {
-                    con.execute("UPDATE files SET content_state=1 WHERE id=?", params![fid])?;
-                }
-                Some(Ok(chunks)) => {
-                    buf.chunks += chunks.len();
-                    n_chunks += chunks.len();
-                    buf.files.push((*fid, name.clone(), chunks));
-                    if buf.chunks >= 64 {
-                        flush_docs(con, emb, &mut buf)?;
+
+        // 1. 본문 색인과 상태는 한 묶음(트랜잭션)으로
+        let mut embed_jobs: Vec<(i64, String, Vec<String>)> = Vec::new();
+        let mut image_jobs: Vec<(i64, Vec<locall::extract::DocImage>)> = Vec::new();
+        {
+            let tx = con.transaction()?;
+            for (r, res) in group.iter().zip(extracted) {
+                match res {
+                    None => {
+                        if r.needs_embed {
+                            tx.execute("UPDATE files SET content_state=2 WHERE id=?", params![r.id])?;
+                        }
+                        mark_body_done(&tx, r.id, r.size, r.mtime)?;
+                    }
+                    // Rust로 못 읽는 파일 (손상된 zip·HWP, pdfium.dll 없음):
+                    // 내용 대기 중이면 파이썬 몫으로 남기고, 본문 색인만 하던 것이면 다시 시도하지 않게 적어 둔다.
+                    // 단 pdfium.dll이 없어서라면 나중에 생기면 읽도록 적지 않는다.
+                    Some(Err(e)) if e.downcast_ref::<NotSupported>().is_some() => {
+                        if r.needs_embed {
+                            left.push(r.id);
+                        } else if !(r.ext == "pdf" && !locall::extract::pdfium_available()) {
+                            mark_body_done(&tx, r.id, r.size, r.mtime)?;
+                        }
+                    }
+                    Some(Err(_)) => {
+                        if r.needs_embed {
+                            tx.execute("UPDATE files SET content_state=-1 WHERE id=?", params![r.id])?;
+                        }
+                        mark_body_done(&tx, r.id, r.size, r.mtime)?;
+                    }
+                    Some(Ok(doc)) => {
+                        replace_body(&tx, r.id, r.size, r.mtime, &doc.parts, doc.ocr_pages, doc.images.len())?;
+                        st.body += doc.parts.len();
+                        st.ocr_pages += doc.ocr_pages;
+                        let ocr_text = doc.ocr_text();
+                        st.ocr_chars += ocr_text.chars().count();
+
+                        let max = cfg.max_chunks_per_file;
+                        if r.needs_embed {
+                            let mut chunks = chunk_text(&doc.text, cfg.chunk_chars, max);
+                            // 본문 조각이 모자라면 OCR 글자로 채운다 (스캔 PDF는 OCR 글자가 전부)
+                            if chunks.len() < max && !ocr_text.is_empty() {
+                                chunks.extend(chunk_text(&ocr_text, cfg.chunk_chars, max - chunks.len()));
+                            }
+                            if doc.text.is_empty() && r.ext == "pdf" {
+                                scanned.push((r.id, r.path.clone()));
+                            }
+                            if chunks.is_empty() {
+                                if !(doc.text.is_empty() && r.ext == "pdf") {
+                                    tx.execute("UPDATE files SET content_state=1 WHERE id=?", params![r.id])?;
+                                }
+                            } else {
+                                embed_jobs.push((r.id, r.name.clone(), chunks));
+                            }
+                        } else if !with_text.contains(&r.id) && !ocr_text.is_empty() {
+                            embed_jobs.push((r.id, r.name.clone(), chunk_text(&ocr_text, cfg.chunk_chars, max)));
+                        }
+                        if !doc.images.is_empty() {
+                            image_jobs.push((r.id, doc.images));
+                        }
                     }
                 }
             }
-            prog.tick(con, done, &format!("· 조각 {} ", format_num(n_chunks)));
+            tx.commit()?;
         }
+
+        // 2. 의미 벡터 (모아서 한꺼번에)
+        for (fid, name, chunks) in embed_jobs {
+            buf.chunks += chunks.len();
+            st.chunks += chunks.len();
+            buf.files.push((fid, name, chunks));
+            if buf.chunks >= 64 {
+                flush_docs(con, emb, &mut buf)?;
+            }
+        }
+        // 3. 문서 속 사진
+        for (fid, images) in image_jobs {
+            st.images += add_doc_images(con, emb, fid, &images)?;
+        }
+
+        done += group.len();
+        prog.tick(
+            con,
+            done,
+            &format!(
+                "· 의미 조각 {} · 본문 조각 {} · OCR {}쪽 ({}자) · 사진 {} ",
+                format_num(st.chunks),
+                format_num(st.body),
+                format_num(st.ocr_pages),
+                format_num(st.ocr_chars),
+                format_num(st.images)
+            ),
+        );
     }
     flush_docs(con, emb, &mut buf)?;
     Ok((left, scanned))
@@ -445,7 +573,8 @@ fn scanned_pdf_phase(con: &mut rusqlite::Connection, emb: &mut Embedder, rows: &
         if let Some(v) = vec {
             add_vector(&tx, *fid, "image", &to_f16_bytes(&v), None)?;
         }
-        tx.execute("UPDATE files SET content_state=? WHERE id=?", params![state, fid])?;
+        // OCR 글자로 본문 벡터를 이미 만들었으면(상태 1) 그대로 둔다
+        tx.execute("UPDATE files SET content_state=? WHERE id=? AND content_state=0", params![state, fid])?;
         tx.commit()?;
         prog.tick(con, i + 1, "");
     }
@@ -497,6 +626,7 @@ fn content_phase(
     cfg: &Config,
     limit: usize,
     leave_unsupported: bool,
+    skip_images: bool,
 ) -> Result<()> {
     let q = |cond: &str| -> Result<Vec<(i64, String, String, String, u64)>> {
         let sql = format!(
@@ -518,7 +648,32 @@ fn content_phase(
             .collect();
         Ok(r)
     };
-    let mut docs = q("!='image'")?;
+    let mut docs: Vec<DocRow> = {
+        // 내용 대기(0)인 문서와, 이미 색인했지만 본문 색인(body)이 없거나 파일과 어긋난 문서(1).
+        // 업데이트 전에 만든 색인은 본문 색인이 없으므로 여기서 한 번 채운다 (의미 벡터는 다시 만들지 않는다).
+        let mut stmt = con.prepare(
+            "SELECT f.id, f.path, f.name, f.ext, f.size, f.mtime, f.content_state FROM files f \
+             LEFT JOIN body_done d ON d.file_id = f.id \
+             WHERE f.kind != 'image' AND (f.content_state = 0 OR (f.content_state = 1 AND \
+               (d.file_id IS NULL OR d.size IS NOT f.size OR d.mtime IS NOT f.mtime))) \
+             ORDER BY f.content_state, f.id",
+        )?;
+        let r = stmt
+            .query_map([], |r| {
+                Ok(DocRow {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    name: r.get(2)?,
+                    ext: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    size: r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0) as u64,
+                    mtime: r.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                    needs_embed: r.get::<_, i64>(6)? == 0,
+                })
+            })?
+            .flatten()
+            .collect();
+        r
+    };
     let imgs = q("='image'")?;
     // 너무 작은 사진(아이콘 등)은 대상 아님
     let small: Vec<i64> = imgs.iter().filter(|r| r.4 < cfg.min_image_kb * 1024).map(|r| r.0).collect();
@@ -538,7 +693,16 @@ fn content_phase(
         docs.truncate(limit);
         imgs.truncate(limit);
     }
-    println!("[내용] 처리할 문서 {}개 · 사진 {}개", format_num(docs.len()), format_num(imgs.len()));
+    if skip_images {
+        imgs.clear();
+    }
+    let body_only = docs.iter().filter(|d| !d.needs_embed).count();
+    println!(
+        "[내용] 처리할 문서 {}개{} · 사진 {}개",
+        format_num(docs.len()),
+        if body_only > 0 { format!(" (그중 {}개는 본문 검색 보강만)", format_num(body_only)) } else { String::new() },
+        format_num(imgs.len())
+    );
     let (mut left, scanned) = if docs.is_empty() { (Vec::new(), Vec::new()) } else { docs_phase(con, emb, cfg, &docs)? };
     if !scanned.is_empty() {
         left.extend(scanned_pdf_phase(con, emb, &scanned)?);
@@ -738,7 +902,7 @@ fn main() -> Result<()> {
     println!("[모델] {} ({:.1}초)", emb.device, t.elapsed().as_secs_f64());
 
     let result = name_phase(&mut con, &mut emb)
-        .and_then(|_| content_phase(&mut con, &mut emb, &cfg, args.limit, args.leave_unsupported));
+        .and_then(|_| content_phase(&mut con, &mut emb, &cfg, args.limit, args.leave_unsupported, args.skip_images));
     bump_version(&con)?;
     result?;
     println!("[완료]");

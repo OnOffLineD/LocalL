@@ -25,6 +25,15 @@ struct Args {
     #[arg(long, help = "모델 없이 키워드 일치만으로 찾기 (모델 적재 전 동작 확인용)")]
     no_model: bool,
 
+    #[arg(long, help = "결과마다 점수 내역과 미리보기 글자도 보이기")]
+    debug: bool,
+
+    #[arg(long, help = "데이터베이스 경로 (기본: data/index.db)")]
+    db: Option<PathBuf>,
+
+    #[arg(long, help = "이 문서에서 본문·OCR 글자·문서 속 사진을 어떻게 꺼내는지 보기 (색인은 안 바꿈)")]
+    extract: Vec<PathBuf>,
+
     queries: Vec<String>,
 }
 
@@ -32,8 +41,45 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let cfg = load_config(None)?;
 
+    if !args.extract.is_empty() {
+        use locall::extract::extract_doc;
+        let opts = cfg.extract_options();
+        println!("[OCR] {}", if locall::ocr::available() { "사용 가능" } else { "인식 언어 없음" });
+        for path in &args.extract {
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let t = Instant::now();
+            match extract_doc(path, &ext, &opts) {
+                Ok(doc) => {
+                    let ocr = doc.ocr_text();
+                    println!(
+                        "== {} ({:.1}초) · 본문 {}자 · 조각 {} · OCR {}쪽 시도 → {}자 · 사진 {}장",
+                        path.display(),
+                        t.elapsed().as_secs_f64(),
+                        doc.text.chars().count(),
+                        doc.parts.len(),
+                        doc.ocr_pages,
+                        ocr.chars().count(),
+                        doc.images.len()
+                    );
+                    for p in doc.parts.iter().filter(|p| p.ocr).take(4) {
+                        let head: String = p.text.chars().take(80).collect();
+                        println!("  [OCR {}쪽] {}", p.page.unwrap_or(0), head.replace('\n', " "));
+                    }
+                    for img in doc.images.iter().take(8) {
+                        println!("  [사진 {}쪽] {}x{}", img.page, img.image.width(), img.image.height());
+                    }
+                }
+                Err(e) => println!("== {} 실패: {:#}", path.display(), e),
+            }
+        }
+        if args.queries.is_empty() && args.image.is_none() {
+            return Ok(());
+        }
+    }
+
     let t = Instant::now();
-    let searcher = Searcher::new(&cfg, &default_db_path())?;
+    let db = args.db.clone().unwrap_or_else(default_db_path);
+    let searcher = Searcher::new(&cfg, &db)?;
     let (files, vectors) = searcher.stats();
     eprintln!("[색인] 파일 {} · 벡터 {} ({:.1}초)", files, vectors, t.elapsed().as_secs_f64());
 
@@ -84,6 +130,13 @@ fn main() -> Result<()> {
         } else {
             for r in resp.results {
                 println!("  {:.3} [{}] {}", r.score, r.match_type, r.path);
+                if args.debug {
+                    println!("        {}", r.debug);
+                    if !r.snippet.is_empty() {
+                        let s: String = r.snippet.chars().take(100).collect();
+                        println!("        「{}」", s);
+                    }
+                }
             }
         }
     }

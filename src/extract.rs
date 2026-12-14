@@ -626,6 +626,11 @@ fn pdfium() -> Option<&'static pdfium_render::prelude::Pdfium> {
         .as_ref()
 }
 
+/// pdfium.dll을 불러올 수 있는지
+pub fn pdfium_available() -> bool {
+    pdfium().is_some()
+}
+
 fn is_password_error(e: &pdfium_render::prelude::PdfiumError) -> bool {
     use pdfium_render::prelude::{PdfiumError, PdfiumInternalError};
     matches!(e, PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError))
@@ -634,25 +639,163 @@ fn is_password_error(e: &pdfium_render::prelude::PdfiumError) -> bool {
 /// 파이썬 `_read_pdf`(PyMuPDF)처럼 쪽마다 글자를 꺼내 줄바꿈으로 잇는다. 암호 문서는 빈 글자.
 /// (MuPDF와 PDFium은 글자 순서·공백이 조금씩 달라 기존 색인과 글자가 똑같지는 않다)
 pub fn read_pdf(path: &Path) -> Result<String> {
+    let pdf = read_pdf_content(path, &ExtractOptions::default())?;
+    Ok(pdf.raw_pages.join("\n"))
+}
+
+/// PDF를 쪽마다 읽은 결과
+#[derive(Default)]
+struct PdfContent {
+    /// 쪽마다 꺼낸 글자 (예전 `read_pdf`와 같은 글자)
+    raw_pages: Vec<String>,
+    /// 그림에서 읽은 글자 (쪽 번호와 함께)
+    ocr_parts: Vec<BodyPart>,
+    /// 문서 속 사진 (의미 검색용)
+    images: Vec<DocImage>,
+    ocr_pages: usize,
+}
+
+/// OCR 쪽으로 볼 기준: 꺼낸 글자(공백 제외)가 이보다 적고, 그림이 쪽의 이만큼 이상을 덮으면
+const OCR_PAGE_MAX_CHARS: usize = 50;
+const OCR_PAGE_MIN_IMAGE_COVER: f32 = 0.2;
+/// OCR용으로 쪽을 그리는 해상도와 가장 긴 변
+const OCR_DPI: f32 = 200.0;
+const OCR_MAX_SIDE: f32 = 4000.0;
+/// 문서 속 사진으로 칠 그림: 쪽 넓이의 3~80% (그보다 크면 스캔 쪽 자체, 작으면 아이콘·로고), 150px 이상
+const DOC_IMAGE_MIN_COVER: f32 = 0.03;
+const DOC_IMAGE_MAX_COVER: f32 = 0.8;
+const DOC_IMAGE_MIN_PX: u32 = 150;
+/// 문서 속 사진 안의 글자도 읽을 최소 크기 (짧은 변)
+const DOC_IMAGE_OCR_MIN_PX: u32 = 300;
+/// 의미 검색용으로 줄여 둘 가장 긴 변 (시각 인코더 입력보다 조금 크게)
+const DOC_IMAGE_KEEP_PX: u32 = 896;
+/// 한 파일에서 OCR을 이만큼 해 봤는데 읽을 만한 글자가 하나도 안 나오면 그 파일은 그만 읽는다
+/// (사진 도감처럼 글자 없는 사진 쪽이 많은 PDF에서 시간을 버리지 않게)
+const OCR_GIVE_UP_AFTER: usize = 4;
+
+/// 8×8 평균 해시 (같은 그림이 여러 쪽에 되풀이되는 로고·머리 그림을 한 번만 넣으려고)
+fn average_hash(img: &image::RgbImage) -> u64 {
+    let small = image::imageops::resize(img, 8, 8, image::imageops::FilterType::Triangle);
+    let lum: Vec<u32> = small.pixels().map(|p| (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000).collect();
+    let avg = lum.iter().sum::<u32>() / lum.len().max(1) as u32;
+    lum.iter().enumerate().fold(0u64, |h, (i, &l)| if l > avg { h | (1 << i) } else { h })
+}
+
+fn shrink(img: image::RgbImage, max: u32) -> image::RgbImage {
+    let (w, h) = img.dimensions();
+    if w.max(h) <= max {
+        return img;
+    }
+    let s = max as f32 / w.max(h) as f32;
+    let (nw, nh) = (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1));
+    image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+}
+
+/// 쪽마다 글자를 꺼내고, 옵션에 따라 글자가 없는 그림 쪽은 OCR로 읽고 문서 속 사진을 모은다.
+/// 암호 문서는 빈 결과.
+fn read_pdf_content(path: &Path, opts: &ExtractOptions) -> Result<PdfContent> {
+    use pdfium_render::prelude::*;
     let pdfium = pdfium().ok_or_else(|| NotSupported("pdfium.dll을 찾지 못했습니다".into()))?;
     let doc = match pdfium.load_pdf_from_file(path, None) {
         Ok(d) => d,
-        Err(e) if is_password_error(&e) => return Ok(String::new()),
+        Err(e) if is_password_error(&e) => return Ok(PdfContent::default()),
         Err(e) => bail!("PDF를 열지 못함: {}", e),
     };
-    let mut parts = Vec::new();
+    let want_ocr = opts.ocr && opts.ocr_max_pages > 0 && crate::ocr::available();
+    let look_at_images = want_ocr || opts.max_images > 0;
+    let mut out = PdfContent::default();
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut ocr_images = 0usize;
+    // (해 본 수, 쓸 만했던 수): 쪽 OCR과 사진 속 글자 OCR을 따로 센다
+    let (mut page_tries, mut page_good) = (0usize, 0usize);
+    let (mut img_tries, mut img_good) = (0usize, 0usize);
     let mut total = 0usize;
-    for page in doc.pages().iter() {
+    for (i, page) in doc.pages().iter().enumerate() {
+        let pno = i as u32 + 1;
         let t = page.text().map(|t| t.all()).unwrap_or_default();
         // PDFium은 줄 끝이 \r\n이다 (MuPDF는 \n)
         let t = t.replace("\r\n", "\n").replace('\r', "\n");
+        let visible = t.chars().filter(|c| !c.is_whitespace()).count();
+
+        if look_at_images {
+            let page_area = (page.width().value * page.height().value).abs().max(1.0);
+            let mut cover = 0.0f32;
+            // 이 쪽에서 모은 사진 (쪽 전체를 OCR하지 않을 때만 그 안의 글자를 따로 읽는다)
+            let mut page_images: Vec<image::RgbImage> = Vec::new();
+            for obj in page.objects().iter() {
+                let Some(io) = obj.as_image_object() else { continue };
+                let (Ok(w), Ok(h)) = (obj.width(), obj.height()) else { continue };
+                let frac = ((w.value * h.value).abs() / page_area).min(1.0);
+                cover += frac;
+                if out.images.len() + page_images.len() >= opts.max_images
+                    || !(DOC_IMAGE_MIN_COVER..=DOC_IMAGE_MAX_COVER).contains(&frac)
+                {
+                    continue;
+                }
+                let Ok(raw) = io.get_raw_image() else { continue };
+                if raw.width() < DOC_IMAGE_MIN_PX || raw.height() < DOC_IMAGE_MIN_PX {
+                    continue;
+                }
+                let rgb = raw.to_rgb8();
+                let hash = average_hash(&rgb);
+                if hashes.iter().any(|&x| (x ^ hash).count_ones() <= 4) {
+                    continue;
+                }
+                hashes.push(hash);
+                page_images.push(rgb);
+            }
+
+            let ocr_page = want_ocr
+                && visible < OCR_PAGE_MAX_CHARS
+                && cover >= OCR_PAGE_MIN_IMAGE_COVER
+                && out.ocr_pages < opts.ocr_max_pages
+                && !(page_tries >= OCR_GIVE_UP_AFTER && page_good == 0);
+            if ocr_page {
+                out.ocr_pages += 1;
+                page_tries += 1;
+                let zoom = OCR_DPI / 72.0;
+                let (pw, ph) = (page.width().value * zoom, page.height().value * zoom);
+                let scale = (OCR_MAX_SIDE / pw.max(ph)).min(1.0);
+                let (tw, th) = ((pw * scale).round().max(1.0) as i32, (ph * scale).round().max(1.0) as i32);
+                if let Ok(bitmap) = page.render_with_config(&PdfRenderConfig::new().set_target_size(tw, th)) {
+                    if let Ok(img) = bitmap.as_image() {
+                        if let Ok(r) = crate::ocr::recognize_any_rotation(&img.to_rgb8()) {
+                            if crate::ocr::usable(&r) {
+                                page_good += 1;
+                                out.ocr_parts.push(BodyPart { page: Some(pno), ocr: true, text: r.text });
+                            }
+                        }
+                    }
+                }
+            }
+            for rgb in page_images {
+                let small_side = rgb.width().min(rgb.height());
+                if want_ocr
+                    && !ocr_page
+                    && small_side >= DOC_IMAGE_OCR_MIN_PX
+                    && ocr_images < opts.max_images
+                    && !(img_tries >= OCR_GIVE_UP_AFTER && img_good == 0)
+                {
+                    ocr_images += 1;
+                    img_tries += 1;
+                    if let Ok(r) = crate::ocr::recognize(&shrink(rgb.clone(), OCR_MAX_SIDE as u32)) {
+                        if crate::ocr::usable(&r) {
+                            img_good += 1;
+                            out.ocr_parts.push(BodyPart { page: Some(pno), ocr: true, text: r.text });
+                        }
+                    }
+                }
+                out.images.push(DocImage { page: pno, image: shrink(rgb, DOC_IMAGE_KEEP_PX) });
+            }
+        }
+
         total += t.chars().count();
-        parts.push(t);
+        out.raw_pages.push(t);
         if total > MAX_CHARS {
             break;
         }
     }
-    Ok(parts.join("\n"))
+    Ok(out)
 }
 
 /// 글자가 없는 스캔 PDF용: 첫 쪽을 80dpi 그림으로 (파이썬 `pdf_first_page_image`).
@@ -691,8 +834,125 @@ impl std::fmt::Display for NotSupported {
 impl std::error::Error for NotSupported {}
 
 pub fn extract_text(path: &Path, ext: &str) -> Result<String> {
+    Ok(extract_doc(path, ext, &ExtractOptions::default())?.text)
+}
+
+/// 본문 색인(키워드 검색)에 넣는 조각 하나
+#[derive(Debug, Clone, PartialEq)]
+pub struct BodyPart {
+    /// PDF 쪽 번호 (1부터). PDF가 아니면 None
+    pub page: Option<u32>,
+    /// 그림에서 OCR로 읽은 글자인지
+    pub ocr: bool,
+    pub text: String,
+}
+
+/// 문서 안의 사진 (의미 검색용으로 줄인 것)
+pub struct DocImage {
+    pub page: u32,
+    pub image: image::RgbImage,
+}
+
+/// 문서 하나에서 꺼낸 것
+#[derive(Default)]
+pub struct DocContent {
+    /// 의미 벡터용 본문 (예전 `extract_text`와 같은 글자. OCR 글자는 들어가지 않는다)
+    pub text: String,
+    /// 키워드 색인용 조각 (본문 전체 + OCR 글자, 공백은 하나로)
+    pub parts: Vec<BodyPart>,
+    /// 문서 속 사진
+    pub images: Vec<DocImage>,
+    /// OCR을 해 본 쪽 수
+    pub ocr_pages: usize,
+}
+
+impl DocContent {
+    /// OCR로 읽은 글자 (쪽 순서대로)
+    pub fn ocr_text(&self) -> String {
+        self.parts.iter().filter(|p| p.ocr).map(|p| p.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// 꺼내기 옵션. 기본값은 예전처럼 글자만 (OCR·사진 없음)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExtractOptions {
+    pub ocr: bool,
+    /// 파일 하나에서 OCR할 최대 쪽 수
+    pub ocr_max_pages: usize,
+    /// 파일 하나에서 모을 최대 사진 수
+    pub max_images: usize,
+}
+
+/// 키워드 색인 조각 크기와 겹침 (경계에 걸친 문구도 찾도록)
+pub const BODY_CHUNK_CHARS: usize = 2000;
+pub const BODY_OVERLAP_CHARS: usize = 120;
+
+/// 공백(줄바꿈 포함)을 하나로 줄인다: 줄이 바뀐 자리에 걸친 문구도 그대로 찾을 수 있게
+pub fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 키워드 색인용으로 나누기: 공백을 줄인 뒤 BODY_CHUNK_CHARS씩, 앞 조각과 조금 겹치게 (가능하면 띄어쓰기에서)
+pub fn split_body(text: &str, page: Option<u32>, ocr: bool) -> Vec<BodyPart> {
+    let flat = collapse_ws(text);
+    let chars: Vec<char> = flat.chars().collect();
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < n {
+        let mut end = (pos + BODY_CHUNK_CHARS).min(n);
+        if end < n {
+            // 뒤쪽 1/5 안에서 띄어쓰기를 찾아 자른다
+            let lo = pos + BODY_CHUNK_CHARS * 4 / 5;
+            if let Some(sp) = (lo..end).rev().find(|&i| chars[i] == ' ') {
+                end = sp;
+            }
+        }
+        let piece: String = chars[pos..end].iter().collect();
+        let piece = piece.trim();
+        if !piece.is_empty() {
+            out.push(BodyPart { page, ocr, text: piece.to_string() });
+        }
+        if end >= n {
+            break;
+        }
+        // 겹치게 돌아가되 낱말 중간에서 시작하지 않도록
+        let mut next = end.saturating_sub(BODY_OVERLAP_CHARS).max(pos + 1);
+        while next < end && chars[next - 1] != ' ' {
+            next += 1;
+        }
+        pos = next;
+    }
+    out
+}
+
+/// 문서에서 본문(의미용), 키워드 색인 조각, (PDF면) OCR 글자와 문서 속 사진을 꺼낸다
+pub fn extract_doc(path: &Path, ext: &str, opts: &ExtractOptions) -> Result<DocContent> {
+    if ext == "pdf" {
+        let pdf = read_pdf_content(path, opts)?;
+        let text: String = clean(&pdf.raw_pages.join("\n")).chars().take(MAX_CHARS).collect();
+        // 쪽마다 조각을 나누되 전체 글자 수 상한은 예전과 같게
+        let mut parts = Vec::new();
+        let mut budget = MAX_CHARS;
+        let mut ocr_iter = pdf.ocr_parts.into_iter().peekable();
+        for (i, raw) in pdf.raw_pages.iter().enumerate() {
+            let pno = i as u32 + 1;
+            if budget > 0 {
+                let page_text: String = clean(raw).chars().take(budget).collect();
+                budget -= page_text.chars().count();
+                parts.extend(split_body(&page_text, Some(pno), false));
+            }
+            while ocr_iter.peek().map_or(false, |p| p.page == Some(pno)) {
+                let p = ocr_iter.next().unwrap();
+                parts.extend(split_body(&p.text, p.page, true));
+            }
+        }
+        for p in ocr_iter {
+            parts.extend(split_body(&p.text, p.page, true));
+        }
+        return Ok(DocContent { text, parts, images: pdf.images, ocr_pages: pdf.ocr_pages });
+    }
     let raw = match ext {
-        "pdf" => read_pdf(path)?,
         "docx" => read_docx(path)?,
         "pptx" => read_pptx(path)?,
         "hwpx" => read_hwpx(path)?,
@@ -700,7 +960,9 @@ pub fn extract_text(path: &Path, ext: &str) -> Result<String> {
         "hwp" => read_hwp(path)?,
         _ => read_plain(path)?,
     };
-    Ok(clean(&raw).chars().take(MAX_CHARS).collect())
+    let text: String = clean(&raw).chars().take(MAX_CHARS).collect();
+    let parts = split_body(&text, None, false);
+    Ok(DocContent { text, parts, images: Vec::new(), ocr_pages: 0 })
 }
 
 /// 파이썬 `chunk_text`: 앞에서부터 size 글자씩, 가능하면 줄/문장 끝에서 자른다
@@ -770,5 +1032,26 @@ mod tests {
         assert_eq!(py_float(1e-5), "1e-05");
         assert_eq!(py_float(12345.5), "12345.5");
         assert_eq!(py_float(2.5e20), "2.5e+20");
+    }
+
+    #[test]
+    fn body_split_overlaps_and_collapses_spaces() {
+        let text = "가나다 ".repeat(2000); // 8000자
+        let parts = split_body(&text, Some(2), false);
+        assert!(parts.len() >= 4);
+        for w in parts.windows(2) {
+            // 앞 조각의 끝이 다음 조각의 앞에 다시 나온다 (경계에 걸친 문구도 찾게)
+            let tail: String = w[0].text.chars().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+            assert!(w[1].text.contains(tail.trim()), "겹침이 있어야 한다");
+        }
+        assert!(parts.iter().all(|p| p.text.chars().count() <= BODY_CHUNK_CHARS && p.page == Some(2)));
+        // 줄바꿈·여러 칸 띄어쓰기는 하나로
+        let one = split_body("예산\n  집행\t계획", None, true);
+        assert_eq!(one, vec![BodyPart { page: None, ocr: true, text: "예산 집행 계획".into() }]);
+        assert!(split_body("   ", None, false).is_empty());
+        // 띄어쓰기 없는 긴 글자도 끝난다
+        let long = "가".repeat(5000);
+        let parts = split_body(&long, None, false);
+        assert_eq!(parts.iter().map(|p| p.text.chars().count()).sum::<usize>(), 5000);
     }
 }

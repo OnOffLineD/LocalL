@@ -5,6 +5,7 @@ pub mod download;
 pub mod embed;
 pub mod extract;
 pub mod hotkey;
+pub mod ocr;
 pub mod scan;
 pub mod search;
 pub mod store;

@@ -975,7 +975,7 @@
         <div class="menu-icon"><img src="assets/icon_refresh.svg" alt="" /></div>
         <div class="menu-info">
           <div class="menu-label">색인 만들기 / 갱신</div>
-          <div class="menu-sub">새 창에서 인덱서 실행</div>
+          <div class="menu-sub" id="display-reindex">새 창에서 인덱서 실행</div>
         </div>
         <div class="menu-arrow">›</div>
       </div>
@@ -1298,6 +1298,8 @@
       else if (r.match_type === "same_image") badgeText = "같은 사진";
       else if (r.match_type === "very_similar") badgeText = "매우 유사";
       else if (r.match_type === "image") badgeText = "비슷한 사진";
+      else if (r.match_type === "ocr") badgeText = "그림 속 글자";
+      else if (r.match_type === "doc_image") badgeText = "문서 속 그림";
 
       // 사진은 미리보기를 보여 주고, 못 만들면 아이콘으로 되돌린다
       const thumbHtml = r.thumb
@@ -1314,7 +1316,7 @@
           <div class="item-desc">${escapeHtml(r.path)}</div>
           ${r.snippet ? `<div class="item-snippet">${escapeHtml(r.snippet)}</div>` : ""}
         </div>
-        ${badgeText ? `<div class="item-badge ${r.match_type === 'text' || r.match_type.includes('image') ? 'highlight' : ''}">${badgeText}</div>` : ""}
+        ${badgeText ? `<div class="item-badge ${r.match_type === 'text' || r.match_type === 'ocr' || r.match_type.includes('image') ? 'highlight' : ''}">${badgeText}</div>` : ""}
       `;
 
       item.addEventListener("click", () => {
@@ -1484,6 +1486,12 @@
     }
     if (cfg && cfg.update) window.onUpdateState(cfg.update);
     if (cfg && cfg.folders) setFoldersSummary(cfg.folders.roots, cfg.folders.excludes);
+    if (cfg && typeof cfg.index_hint === "boolean") {
+      // 업데이트로 본문 검색(본문 전체·OCR·쪽 번호)이 생겼는데 색인에 아직 없을 때
+      const el = document.getElementById("display-reindex");
+      el.textContent = cfg.index_hint ? "본문 검색 보강 필요 · 한 번 실행해 주세요" : "새 창에서 인덱서 실행";
+      el.className = "menu-sub" + (cfg.index_hint ? " highlight" : "");
+    }
   };
 
   // --- GPU 색인 가속 (CUDA) ---

@@ -30,6 +30,27 @@ pub struct Config {
     pub dim: usize,
     #[serde(default)]
     pub index_cuda: bool,
+    // 아래는 v0.1.7에 생긴 설정. 업데이트는 config.json을 덮어쓰지 않으므로 파일에 없어도 기본값으로 돈다.
+    /// 글자가 없는 PDF 쪽·문서 속 사진의 글자를 Windows OCR로 읽기
+    #[serde(default = "default_true")]
+    pub ocr: bool,
+    /// PDF 하나에서 OCR할 최대 쪽 수
+    #[serde(default = "default_ocr_max_pages")]
+    pub ocr_max_pages: usize,
+    /// PDF 하나에서 의미 검색용으로 꺼낼 최대 사진 수 (0이면 안 꺼냄)
+    #[serde(default = "default_doc_images")]
+    pub doc_images_per_file: usize,
+}
+
+impl Config {
+    /// 색인기가 문서를 꺼낼 때 쓰는 옵션
+    pub fn extract_options(&self) -> crate::extract::ExtractOptions {
+        crate::extract::ExtractOptions {
+            ocr: self.ocr,
+            ocr_max_pages: self.ocr_max_pages,
+            max_images: self.doc_images_per_file,
+        }
+    }
 }
 
 fn default_true() -> bool { true }
@@ -39,6 +60,8 @@ fn default_max_doc_mb() -> u64 { 200 }
 fn default_min_image_kb() -> u64 { 8 }
 fn default_model() -> String { "google/embeddinggemma-2".into() }
 fn default_dim() -> usize { 512 }
+fn default_ocr_max_pages() -> usize { 40 }
+fn default_doc_images() -> usize { 6 }
 
 pub fn base_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
