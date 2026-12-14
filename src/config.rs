@@ -557,7 +557,11 @@ pub fn save_index_cuda(enabled: bool) -> Result<()> {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = include_str!("../config.json");
+    /// 저장소의 config.json. 체크아웃 설정(core.autocrlf)에 따라 CRLF로 받아질 수 있어
+    /// (GitHub Actions의 Windows 실행기가 그렇다) LF로 맞춘다. CRLF는 keeps_crlf_line_endings에서 따로 본다.
+    fn sample() -> String {
+        include_str!("../config.json").replace("\r\n", "\n")
+    }
 
     fn parse_list(text: &str, key: &str) -> Vec<String> {
         let v: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -567,23 +571,25 @@ mod tests {
     #[test]
     fn replaces_only_the_array() {
         let items = vec!["~/Desktop".to_string(), "<current_drive>".to_string(), r"D:\자료 모음\[2024] 사진".to_string()];
-        let out = replace_array_text(SAMPLE, "roots", &items).unwrap();
+        let sample = sample();
+        let out = replace_array_text(&sample, "roots", &items).unwrap();
         assert_eq!(parse_list(&out, "roots"), items);
         // 다른 항목과 서식은 그대로
         assert!(serde_json::from_str::<Config>(&out).is_ok());
         let after = &out[out.find("\"include_kinds\"").unwrap()..];
-        assert_eq!(after, &SAMPLE[SAMPLE.find("\"include_kinds\"").unwrap()..]);
+        assert_eq!(after, &sample[sample.find("\"include_kinds\"").unwrap()..]);
         assert!(out.starts_with("{\n  \"hotkey\": \"ctrl+shift+space\",\n  \"roots\": [\n    \"~/Desktop\",\n"));
     }
 
     #[test]
     fn fills_and_empties_one_line_array() {
         let items = vec![r"C:\Users\me\AppData\Local\Temp".to_string()];
-        let out = replace_array_text(SAMPLE, "exclude_paths", &items).unwrap();
+        let sample = sample();
+        let out = replace_array_text(&sample, "exclude_paths", &items).unwrap();
         assert_eq!(parse_list(&out, "exclude_paths"), items);
         assert!(out.contains("  \"exclude_paths\": [\n    \"C:\\\\Users\\\\me\\\\AppData\\\\Local\\\\Temp\"\n  ],"));
         let back = replace_array_text(&out, "exclude_paths", &[]).unwrap();
-        assert_eq!(back, SAMPLE);
+        assert_eq!(back, sample);
     }
 
     #[test]
@@ -598,7 +604,7 @@ mod tests {
 
     #[test]
     fn keeps_crlf_line_endings() {
-        let text = SAMPLE.replace('\n', "\r\n");
+        let text = sample().replace('\n', "\r\n");
         let out = replace_array_text(&text, "roots", &["a".to_string(), "b".to_string()]).unwrap();
         assert!(out.contains("\"roots\": [\r\n    \"a\",\r\n    \"b\"\r\n  ],"));
         assert!(!out.replace("\r\n", "").contains('\n'));
